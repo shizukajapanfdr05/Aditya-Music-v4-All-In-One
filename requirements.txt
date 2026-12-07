@@ -1,0 +1,12 @@
+kurigram
+tgcrypto==1.2.5
+py-tgcalls==0.9.7
+yt-dlp[default]
+youtube_search
+aiohttp
+fastapi
+uvicorn
+Pillow
+psutil
+python-dotenv
+httpx
