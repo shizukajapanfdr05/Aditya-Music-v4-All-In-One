@@ -388,6 +388,14 @@ async def vplay_command(client, message: Message):
     await _do_play(message, message.text.split(None, 1)[1], with_video=True)
 
 
+def _debug_reason(err, user_id) -> str:
+    """Sirf OWNER ko error ka reason dikhata hai (key chhupa kar), taaki debugging aasaan ho."""
+    if user_id and user_id == config.OWNER_ID:
+        txt = re.sub(r"key=[^&\s]+", "key=***", str(err))[:220]
+        return f"\n\n🔧 Debug (owner only): {esc(txt)}"
+    return ""
+
+
 async def _do_play(message: Message, query: str, with_video: bool = False):
     chat_id = message.chat.id
     requester = message.from_user.first_name if message.from_user else "Someone"
@@ -426,6 +434,7 @@ async def _do_play(message: Message, query: str, with_video: bool = False):
         LOGGER.error(f"Stream URL error: {e}")
         return await status.edit_text(
             f"❌ {smallcaps_title('could not load this track, try again shortly or send another song')}."
+            + _debug_reason(e, requester_id)
         )
 
     track["stream_url"] = stream_url
@@ -437,6 +446,7 @@ async def _do_play(message: Message, query: str, with_video: bool = False):
             return await status.edit_text(
                 "❌ Video source is unavailable right now. Check that the API video endpoint is enabled, "
                 "then try /vplay again. You can still use /play for audio."
+                + _debug_reason(e, requester_id)
             )
     track["requested_by"] = requester
     track["requested_by_id"] = requester_id

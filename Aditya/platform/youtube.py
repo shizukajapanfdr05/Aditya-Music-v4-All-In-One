@@ -1,71 +1,117 @@
 import os
+import re
 import asyncio
+import logging
 import aiohttp
 from urllib.parse import urlencode, urljoin
 import time
 import json
-from youtube_search import YoutubeSearch
 
 from Aditya.core import config
+from stream_api.main import _make_ydl, _cookies_path
+
+LOG = logging.getLogger("MusicBot")
 
 DOWNLOAD_DIR = "downloads"
 os.makedirs(DOWNLOAD_DIR, exist_ok=True)
 
-
-async def search_youtube(query: str):
-    """YouTube pe search karta hai, pehla result deta hai (raw dict, library format)."""
-    loop = asyncio.get_event_loop()
-
-    def _search():
-        results = YoutubeSearch(query, max_results=1).to_dict()
-        return results[0] if results else None
-
-    return await loop.run_in_executor(None, _search)
+_YT_URL_ID_RE = re.compile(r"(?:v=|youtu\.be/|/shorts/|/embed/|/live/)([A-Za-z0-9_-]{11})")
 
 
-async def search_track(query: str):
-    """search_youtube ka normalized wrapper — id/title/duration/thumbnail/url deta hai."""
-    result = await search_youtube(query)
-    if not result:
-        return None
+def _fmt_duration(sec) -> str:
+    """Seconds ko '3:33' ya '1:04:38' string mein badalta hai (bot isi format ko padhta hai)."""
+    try:
+        sec = int(sec)
+    except (TypeError, ValueError):
+        return ""
+    if sec <= 0:
+        return ""
+    h, rem = divmod(sec, 3600)
+    m, s = divmod(rem, 60)
+    return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
 
-    thumbnails = result.get("thumbnails") or []
-    video_id = result.get("id")
 
+def _track_dict(video_id: str, title: str = "Unknown", duration: str = "") -> dict:
     return {
         "id": video_id,
-        "title": result.get("title", "Unknown"),
-        "duration": result.get("duration", ""),
-        "thumbnail": thumbnails[0] if thumbnails else None,
-        "url": f"https://www.youtube.com/watch?v={video_id}" if video_id else None,
+        "title": title or "Unknown",
+        "duration": duration,
+        "thumbnail": f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg",
+        "url": f"https://www.youtube.com/watch?v={video_id}",
     }
 
 
-async def search_related_track(seed_title: str, exclude_ids=None):
-    """Autoplay ke liye 'related' track dhoondta hai — seed track ke title se
-    hi search karke, pehli aisi result jo already play na ho chuki ho (exclude_ids
-    mein na ho) use karta hai. YouTube ka koi official 'related videos' API
-    yahan use nahi ho raha (youtube_search library isse support nahi karti),
-    isliye yeh best-effort approximation hai."""
-    exclude_ids = exclude_ids or set()
+def _ytdlp_search(query: str, n: int):
+    """yt-dlp se search (YouTube ke page-scraping se zyada bharosemand)."""
+    opts = {"quiet": True, "no_warnings": True, "extract_flat": True,
+            "skip_download": True, "socket_timeout": 20}
+    ck = _cookies_path()
+    if ck:
+        opts["cookiefile"] = ck
+    with _make_ydl(opts) as ydl:
+        info = ydl.extract_info(f"ytsearch{n}:{query}", download=False)
+    out = []
+    for e in (info or {}).get("entries") or []:
+        vid = (e or {}).get("id") or ""
+        if len(vid) == 11:
+            out.append(_track_dict(vid, e.get("title"), _fmt_duration(e.get("duration"))))
+    return out
+
+
+def _legacy_search(query: str, n: int):
+    """Purani library — sirf backup ke liye."""
+    from youtube_search import YoutubeSearch
+    out = []
+    for r in YoutubeSearch(query, max_results=n).to_dict() or []:
+        vid = r.get("id") or ""
+        if len(vid) == 11:
+            out.append(_track_dict(vid, r.get("title"), r.get("duration", "")))
+    return out
+
+
+def _search_sync(query: str, n: int):
+    try:
+        res = _ytdlp_search(query, n)
+        if res:
+            return res
+    except Exception as e:
+        LOG.warning(f"yt-dlp search fail ({query!r}): {e}")
+    try:
+        return _legacy_search(query, n)
+    except Exception as e:
+        LOG.warning(f"backup search bhi fail ({query!r}): {e!r}")
+    return []
+
+
+async def _search(query: str, n: int):
     loop = asyncio.get_event_loop()
+    return await loop.run_in_executor(None, _search_sync, query, n)
 
-    def _search():
-        results = YoutubeSearch(seed_title, max_results=6).to_dict()
-        return results
 
-    results = await loop.run_in_executor(None, _search)
-    for r in results or []:
-        vid = r.get("id")
-        if vid and vid not in exclude_ids:
-            thumbnails = r.get("thumbnails") or []
-            return {
-                "id": vid,
-                "title": r.get("title", "Unknown"),
-                "duration": r.get("duration", ""),
-                "thumbnail": thumbnails[0] if thumbnails else None,
-                "url": f"https://www.youtube.com/watch?v={vid}",
-            }
+async def search_track(query: str):
+    """Gaana dhoondta hai (naam ya YouTube link) — id/title/duration/thumbnail/url deta hai."""
+    query = (query or "").strip()
+    if not query:
+        return None
+
+    m = _YT_URL_ID_RE.search(query)
+    if m:  # seedha YouTube link diya hai
+        vid = m.group(1)
+        for t in await _search(vid, 3):
+            if t["id"] == vid:
+                return t
+        return _track_dict(vid, "YouTube Track")  # metadata na mile tab bhi gaana chalega
+
+    results = await _search(query, 1)
+    return results[0] if results else None
+
+
+async def search_related_track(seed_title: str, exclude_ids=None):
+    """Autoplay ke liye: seed title se search karke pehla aisa track jo exclude_ids mein na ho."""
+    exclude_ids = exclude_ids or set()
+    for t in await _search(seed_title, 6):
+        if t["id"] not in exclude_ids:
+            return t
     return None
 
 
@@ -125,7 +171,7 @@ async def _resolve_link(video_id: str) -> str:
                     allow_redirects=True,
                 ) as resp:
                     if resp.status >= 400:
-                        last_err = f"API ne status {resp.status} diya"
+                        last_err = f"API ne status {resp.status} diya: {(await resp.text())[:200]}"
                         await asyncio.sleep(2)
                         continue
 
@@ -167,7 +213,7 @@ async def _resolve_video_link(video_id: str) -> str:
             async with aiohttp.ClientSession() as session:
                 async with session.get(api_url, timeout=aiohttp.ClientTimeout(total=60), allow_redirects=True) as resp:
                     if resp.status >= 400:
-                        last_err = f"Video API status {resp.status}"
+                        last_err = f"Video API status {resp.status}: {(await resp.text())[:200]}"
                         await asyncio.sleep(2)
                         continue
                     ctype = (resp.headers.get("Content-Type") or "").lower()
