@@ -1,4 +1,3 @@
-# yt-dlp ko Python 3.11+ aur Node 22+ chahiye (purane versions par YouTube nahi chalta)
 FROM node:22-bullseye-slim AS node
 FROM python:3.11-slim
 
@@ -19,6 +18,4 @@ COPY . /app/
 RUN pip install --no-cache-dir -U pip \
     && pip install --no-cache-dir -r requirements.txt
 
-# Har start par yt-dlp update (YouTube roz badalta hai) aur versions Logs mein dikhao.
-# Bot sirf Aditya package ke through chalta hai — folder ke bina start nahi hoga
 CMD ["sh", "-c", "pip install -q -U 'yt-dlp[default]' || true; echo \"node: $(node --version) | yt-dlp: $(python3 -c 'import yt_dlp.version as v; print(v.__version__)')\"; python3 -m Aditya"]
