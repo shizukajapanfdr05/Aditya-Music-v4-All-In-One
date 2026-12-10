@@ -44,6 +44,9 @@ from Aditya.nowplaying import generate_now_playing_card
 from Aditya.platform.assistant_join import ensure_assistant_in_chat
 
 ADMIN_STATUSES = (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.OWNER)
+# Free 512 MB server par video crash karati hai — default band. Bade server par ENABLE_VIDEO=1.
+VIDEO_ENABLED = os.getenv("ENABLE_VIDEO", "0") == "1"
+
 COMMAND_NAMES = ["start", "help", "ping", "play", "vplay", "pause", "resume", "skip", "stop", "id"]
 
 
@@ -195,11 +198,10 @@ def _welcome_text(user_name: str, user_id: int, bot_username: str) -> str:
         f"<b>💮 Yσυ Aʀє Usɪηɢ {bot_tag} : "
         f"{smallcaps_title('a simple and fast music player for your telegram voice chats')}.\n\n"
         f"● {smallcaps_title('play')} : {smallcaps_title('youtube audio in seconds')}.\n"
-        f"● {smallcaps_title('vplay')} : {smallcaps_title('music video with audio in voice chat')}.\n"
         f"● {smallcaps_title('quality')} : {smallcaps_title('clean and smooth audio')}.\n"
         f"● {smallcaps_title('control')} : {smallcaps_title('pause, resume, skip and stop')}.\n\n"
         f"🎋 {smallcaps_title('start a voice chat and send')} /play {smallcaps_title('song name')} "
-        f"{smallcaps_title('or')} /vplay {smallcaps_title('song name/video url')}.\n"
+        f"\n"
         f"{smallcaps_title('click help to see all commands')}.</b>"
     )
     return f"{greeting}\n\n{details}"
@@ -210,7 +212,6 @@ HELP_TEXT = (
     + "\n\n"
     + blockquote(
         f"➻ /play [{std_smallcaps('song name')}] : {std_smallcaps('play audio or add it to the queue')}\n"
-        f"➻ /vplay [{std_smallcaps('song name/video url')}] : {std_smallcaps('play audio + video in voice chat')}\n"
         f"➻ /pause : {std_smallcaps('pause the stream')}\n"
         f"➻ /resume : {std_smallcaps('resume the stream')}\n"
         f"➻ /skip : {std_smallcaps('play the next track')}\n"
@@ -391,12 +392,14 @@ async def vplay_command(client, message: Message):
 def _debug_reason(err, user_id) -> str:
     """Sirf OWNER ko error ka reason dikhata hai (key chhupa kar), taaki debugging aasaan ho."""
     if user_id and user_id == config.OWNER_ID:
-        txt = re.sub(r"key=[^&\s]+", "key=***", str(err))[:220]
+        txt = re.sub(r"key=[^&\s]+", "key=***", str(err))[:450]
         return f"\n\n🔧 Debug (owner only): {esc(txt)}"
     return ""
 
 
 async def _do_play(message: Message, query: str, with_video: bool = False):
+    if with_video and not VIDEO_ENABLED:
+        with_video = False  # video band hai -> /vplay bhi audio chalayega
     chat_id = message.chat.id
     requester = message.from_user.first_name if message.from_user else "Someone"
     requester_id = message.from_user.id if message.from_user else None
@@ -443,11 +446,15 @@ async def _do_play(message: Message, query: str, with_video: bool = False):
             track["video_path"] = await get_video_file(track["id"])
         except Exception as e:
             LOGGER.error(f"Video download error: {e!r}")
-            return await status.edit_text(
-                "❌ Video source is unavailable right now. Check that the API video endpoint is enabled, "
-                "then try /vplay again. You can still use /play for audio."
-                + _debug_reason(e, requester_id)
-            )
+            track.pop("video_path", None)   # video nahi mili -> sirf audio chalega
+            try:
+                await bot.send_message(
+                    chat_id,
+                    "ℹ️ Video is unavailable on this server right now, playing audio only."
+                    + _debug_reason(e, requester_id)
+                )
+            except Exception:
+                pass
     track["requested_by"] = requester
     track["requested_by_id"] = requester_id
 

@@ -31,11 +31,13 @@ CACHE_DIR = os.path.abspath(os.getenv("CACHE_DIR", "api_cache"))
 CACHE_MAX_AGE = int(os.getenv("CACHE_MAX_AGE", str(3 * 3600)))
 COOKIES_SRC = os.getenv("YT_COOKIES_FILE", "")             # cookies.txt (Netscape format), optional
 MAX_DURATION = int(os.getenv("MAX_DURATION_SEC", "3600"))   # 1 ghante se lamba gaana reject
-MAX_PARALLEL = int(os.getenv("MAX_PARALLEL", "2"))
-VIDEO_MAX_HEIGHT = int(os.getenv("VIDEO_MAX_HEIGHT", "480"))
+MAX_PARALLEL = int(os.getenv("MAX_PARALLEL", "1"))
+VIDEO_MAX_HEIGHT = int(os.getenv("VIDEO_MAX_HEIGHT", "360"))
 # AUDIO_MP3=1 karne par audio MP3 mein convert hota hai (CPU zyada lagta hai).
 # Default: bina convert kiye seedha m4a/webm — free server par fast.
 AUDIO_MP3 = os.getenv("AUDIO_MP3", "0") == "1"
+# Video (merge + streaming) 512 MB free server ki memory bhar deta hai. Bade server par ENABLE_VIDEO=1 karo.
+ENABLE_VIDEO = os.getenv("ENABLE_VIDEO", "0") == "1"
 
 VALID_KEYS = {k.strip() for k in os.getenv("STREAM_API_KEYS", "").split(",") if k.strip()}
 VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
@@ -60,6 +62,23 @@ async def _authorize(key: str, kind: str):
     ok, code, msg = await keystore.check_and_count(key, kind)
     if not ok:
         raise HTTPException(code, msg)
+
+
+MEM_GUARD_MB = int(os.getenv("MEM_GUARD_MB", "440"))
+
+
+def _container_anon_mb():
+    """Container ki non-reclaimable memory (MB). Padh na paye to None (guard band)."""
+    for path, key in (("/sys/fs/cgroup/memory.stat", "anon "),
+                      ("/sys/fs/cgroup/memory/memory.stat", "total_rss ")):
+        try:
+            with open(path) as f:
+                for line in f:
+                    if line.startswith(key):
+                        return int(line.split()[1]) // (1024 * 1024)
+        except (OSError, ValueError):
+            continue
+    return None
 
 
 def _check_id(video_id: str):
@@ -91,6 +110,29 @@ def _cookies_path():
     return None
 
 
+class _CaptureLogger:
+    """yt-dlp ki warnings/errors pakadta hai, taaki asli wajah (jaise bot-check) dikh sake."""
+    def __init__(self):
+        self.msgs = []
+
+    def debug(self, m):
+        pass
+
+    def info(self, m):
+        pass
+
+    def warning(self, m):
+        self.msgs.append(str(m))
+
+    def error(self, m):
+        self.msgs.append(str(m))
+
+
+def _clean(msg: str) -> str:
+    msg = str(msg).split("; please report")[0]
+    return msg.replace("ERROR: ", "").replace("WARNING: ", "").strip()
+
+
 def _make_ydl(opts: dict):
     # Node.js runtime enable karo (YouTube ke signature solve karne ke liye zaroori)
     try:
@@ -106,6 +148,9 @@ def _base_opts():
     ck = _cookies_path()
     if ck:
         opts["cookiefile"] = ck
+    clients = os.getenv("YT_PLAYER_CLIENTS", "").strip()   # optional, jaise: tv,web_safari,mweb
+    if clients:
+        opts["extractor_args"] = {"youtube": {"player_client": [c.strip() for c in clients.split(",") if c.strip()]}}
     return opts
 
 
@@ -116,21 +161,37 @@ def _find_audio(video_id: str):
     return None
 
 
+def _match_filter(info, *, incomplete=False):
+    """Live ya bahut lambe video skip karo (extract ke saath hi, dobara extract nahi karna padta)."""
+    if info.get("is_live"):
+        return "live stream"
+    d = info.get("duration")
+    if d and d > MAX_DURATION:
+        return "too long"
+    return None
+
+
+def _find_video(video_id: str):
+    for p in sorted(glob.glob(os.path.join(CACHE_DIR, f"{video_id}_v.*"))):
+        if p.lower().endswith((".mp4", ".mkv", ".webm")) and os.path.getsize(p) > 20_000:
+            return p
+    return None
+
+
 def _download(video_id: str, kind: str) -> str:
     url = f"https://www.youtube.com/watch?v={video_id}"
 
-    if kind == "audio":
-        cached = _find_audio(video_id)
-        if cached:
-            os.utime(cached)
-            return cached
-    else:
-        final = os.path.join(CACHE_DIR, f"{video_id}_v.mp4")
-        if os.path.isfile(final) and os.path.getsize(final) > 20_000:
-            os.utime(final)
-            return final
+    cached = _find_audio(video_id) if kind == "audio" else _find_video(video_id)
+    if cached:
+        os.utime(cached)
+        return cached
 
     opts = _base_opts()
+    cap = _CaptureLogger()
+    opts["logger"] = cap
+    opts["no_warnings"] = False
+    opts["match_filter"] = _match_filter
+    opts["concurrent_fragment_downloads"] = 4
     if kind == "audio":
         if AUDIO_MP3:
             opts.update({
@@ -143,28 +204,36 @@ def _download(video_id: str, kind: str) -> str:
     else:
         h = VIDEO_MAX_HEIGHT
         opts.update({
-            "format": f"bv*[height<={h}][ext=mp4]+ba[ext=m4a]/b[height<={h}][ext=mp4]/b[height<={h}]/b",
+            # mp4+m4a pehle, nahi mile to koi bhi video+audio, aakhir mein best
+            "format": (f"bv*[height<={h}][ext=mp4]+ba[ext=m4a]/bv*[height<={h}]+ba/"
+                       f"b[height<={h}]/bv*+ba/b"),
             "merge_output_format": "mp4",
             "outtmpl": os.path.join(CACHE_DIR, "%(id)s_v.%(ext)s"),
         })
 
-    with _make_ydl(opts) as ydl:
-        info = ydl.extract_info(url, download=False)
-        if (info.get("duration") or 0) > MAX_DURATION:
-            raise HTTPException(413, "Video bahut lamba hai")
-        if info.get("is_live"):
-            raise HTTPException(422, "Live stream support nahi hai")
-        ydl.download([url])
+    try:
+        with _make_ydl(opts) as ydl:
+            ydl.extract_info(url, download=True)   # ek hi baar extract + download (pehle do baar hota tha)
+    except Exception as e:
+        why = " | ".join(dict.fromkeys(_clean(m) for m in cap.msgs[-4:]))
+        raise RuntimeError(f"{_clean(e)}" + (f" || {why}" if why else ""))
 
-    result = _find_audio(video_id) if kind == "audio" else final
-    if not result or not os.path.isfile(result):
-        raise HTTPException(502, "File ban nahi paayi")
+    result = _find_audio(video_id) if kind == "audio" else _find_video(video_id)
+    if not result:
+        raise HTTPException(413, "Video bahut lamba/live hai ya file ban nahi paayi")
     return result
 
 
 async def _serve(video_id: str, key: str, kind: str):
     await _authorize(key, kind)
     _check_id(video_id)
+    mem = _container_anon_mb()
+    if mem is not None:
+        LOG.warning("memory before %s download: %s MB (guard %s MB)", kind, mem, MEM_GUARD_MB)
+        if mem > MEM_GUARD_MB and not _find_audio(video_id):
+            raise HTTPException(503, "Server busy (low memory), try again in a minute")
+    if kind == "video" and not ENABLE_VIDEO:
+        raise HTTPException(403, "Video is disabled on this free server (low memory). Use /play for audio.")
     lock = _locks.setdefault(f"{kind}:{video_id}", asyncio.Lock())
     async with lock:
         async with _sem:
@@ -175,7 +244,7 @@ async def _serve(video_id: str, key: str, kind: str):
                 raise
             except Exception as e:
                 LOG.error("download fail %s %s: %s", kind, video_id, e)
-                raise HTTPException(502, f"Download fail: {str(e)[:200]}")
+                raise HTTPException(502, f"Download fail: {str(e)[:450]}")
     _cleanup()
     if kind == "audio":
         mime = AUDIO_MIME.get(os.path.splitext(path)[1].lower(), "audio/mpeg")

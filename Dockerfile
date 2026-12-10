@@ -13,6 +13,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
 
+# glibc ke multiple memory arenas Python threads mein 100+ MB bekaar le lete hain
+ENV MALLOC_ARENA_MAX=2
+
 WORKDIR /app
 COPY . /app/
 

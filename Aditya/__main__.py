@@ -19,7 +19,6 @@ BOT_COMMANDS = [
     ("start", "start the bot"),
     ("help", "help and command menu"),
     ("play", "play audio"),
-    ("vplay", "play music video in voice chat"),
     ("pause", "pause playback"),
     ("resume", "resume playback"),
     ("skip", "skip the track"),
