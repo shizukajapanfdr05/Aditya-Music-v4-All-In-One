@@ -31,6 +31,8 @@ START_IMAGE_URL = os.getenv("START_IMAGE_URL", "")
 # Default: bot apni hi API (same service) use karta hai. Alag server ho to env mein URL do.
 STREAM_API_BASE = os.getenv("STREAM_API_BASE", f"http://127.0.0.1:{PORT}")
 STREAM_API_KEY = os.getenv("STREAM_API_KEY", "")
+# True = bot apni hi download engine seedha use karta hai (HTTP ke bina). Alag API ho to STREAM_API_BASE do.
+LOCAL_STREAM = not os.getenv("STREAM_API_BASE", "").strip()
 
 # Render apne aap deta hai — bot khud ko ping karke sleep hone se bachata hai
 RENDER_EXTERNAL_URL = os.getenv("RENDER_EXTERNAL_URL", "")

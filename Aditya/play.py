@@ -26,7 +26,7 @@ from Aditya.core import config
 from Aditya.core import music_queue as q
 from Aditya.core import progress
 from Aditya.core.clients import bot, assistant, call_py, LOGGER, START_TIME
-from Aditya.platform.youtube import search_track, get_stream_url, get_video_file
+from Aditya.platform.youtube import search_track, get_stream_url, get_video_file, release_track_files
 from Aditya.core.helpers import (
     smallcaps,
     smallcaps_title,
@@ -46,6 +46,8 @@ from Aditya.platform.assistant_join import ensure_assistant_in_chat
 ADMIN_STATUSES = (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.OWNER)
 # Free 512 MB server par video crash karati hai — default band. Bade server par ENABLE_VIDEO=1.
 VIDEO_ENABLED = os.getenv("ENABLE_VIDEO", "0") == "1"
+# Queue mein ek saath kitne gaane (naye gaane ke liye pehle se download hote hain — free server ke liye limit)
+MAX_QUEUE = int(os.getenv("MAX_QUEUE", "5"))
 
 COMMAND_NAMES = ["start", "help", "ping", "play", "vplay", "pause", "resume", "skip", "stop", "id"]
 
@@ -410,6 +412,12 @@ async def _do_play(message: Message, query: str, with_video: bool = False):
     except Exception as e:
         LOGGER.warning(f"Play command msg delete fail: {e}")
 
+    if q.is_playing(chat_id) and len(q.get_queue(chat_id)) >= MAX_QUEUE:
+        return await bot.send_message(
+            chat_id,
+            f"❌ {smallcaps_title('queue is full, please wait for the current songs to finish')}."
+        )
+
     joined, reason = await ensure_assistant_in_chat(chat_id, assistant)
     if not joined:
         if reason == "flood_wait":
@@ -652,18 +660,39 @@ async def on_stream_end(client, update):
     await _play_next(chat_id, silent_empty=True)
 
 
+def _release_track(track, chat_id: int):
+    """Khatam hue gaane ki file hata do — par tab nahi jab wahi gaana kisi aur chat mein baj raha/queue mein ho."""
+    vid = (track or {}).get("id")
+    if not vid:
+        return
+    for cid, t in list(q._now_playing.items()):
+        if cid != chat_id and (t or {}).get("id") == vid:
+            return
+    for lst in list(q._queues.values()):
+        if any((t or {}).get("id") == vid for t in lst):
+            return
+    try:
+        release_track_files(vid)
+    except Exception as e:
+        LOGGER.warning(f"release files fail: {e!r}")
+
+
 async def _leave_and_clear(chat_id: int):
+    tracks = [t for t in [q.get_now_playing(chat_id)] + list(q.get_queue(chat_id)) if t]
     try:
         await call_py.leave_group_call(chat_id)
     except Exception:
         pass
     q.clear(chat_id)
     progress.clear(chat_id)
+    for t in tracks:
+        _release_track(t, chat_id)
 
 
 async def _play_next(chat_id: int, edit_message: Message = None, silent_empty: bool = False):
     """Queue mein agla track ho to wahi play karta hai, nahi to VC chhod deta hai.
     Skip button, /skip aur track khatam hone (on_stream_end) — teeno yahi use karte hain."""
+    prev_track = q.get_now_playing(chat_id)
     next_track = q.pop_next(chat_id)
 
     if not next_track:
@@ -691,6 +720,8 @@ async def _play_next(chat_id: int, edit_message: Message = None, silent_empty: b
             return
 
     q.set_now_playing(chat_id, next_track)
+    if prev_track and prev_track.get("id") != next_track.get("id"):
+        _release_track(prev_track, chat_id)   # purana gaana khatam -> uski file + memory khali
     await _send_now_playing(chat_id, next_track, edit_message=edit_message)
 
 

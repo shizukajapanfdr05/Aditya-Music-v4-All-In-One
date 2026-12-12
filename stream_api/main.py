@@ -16,6 +16,7 @@ import logging
 import os
 import re
 import shutil
+import sys
 import tempfile
 import time
 
@@ -28,7 +29,7 @@ from stream_api import keystore
 LOG = logging.getLogger("stream_api")
 
 CACHE_DIR = os.path.abspath(os.getenv("CACHE_DIR", "api_cache"))
-CACHE_MAX_AGE = int(os.getenv("CACHE_MAX_AGE", str(3 * 3600)))
+CACHE_MAX_AGE = int(os.getenv("CACHE_MAX_AGE", str(6 * 3600)))
 COOKIES_SRC = os.getenv("YT_COOKIES_FILE", "")             # cookies.txt (Netscape format), optional
 MAX_DURATION = int(os.getenv("MAX_DURATION_SEC", "3600"))   # 1 ghante se lamba gaana reject
 MAX_PARALLEL = int(os.getenv("MAX_PARALLEL", "1"))
@@ -64,7 +65,11 @@ async def _authorize(key: str, kind: str):
         raise HTTPException(code, msg)
 
 
-MEM_GUARD_MB = int(os.getenv("MEM_GUARD_MB", "440"))
+# Download se pehle container ki memory is se zyada ho to naya download mana (crash se behtar)
+MEM_GUARD_MB = int(os.getenv("MEM_GUARD_MB", "330"))
+# Download ke dauran memory is se upar jaye to yt-dlp ko turant band kar do (container 512 MB par girta hai)
+MEM_KILL_MB = int(os.getenv("MEM_KILL_MB", "460"))
+DOWNLOAD_TIMEOUT = int(os.getenv("DOWNLOAD_TIMEOUT_SEC", "240"))
 
 
 def _container_anon_mb():
@@ -178,79 +183,184 @@ def _find_video(video_id: str):
     return None
 
 
-def _download(video_id: str, kind: str) -> str:
-    url = f"https://www.youtube.com/watch?v={video_id}"
+def _trim_memory():
+    """Python ki khali ho chuki memory OS ko wapas do."""
+    try:
+        import ctypes
+        import gc
+        gc.collect()
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except Exception:
+        pass
 
+
+def _ytdlp_cmd(video_id: str, kind: str, with_js_flag: bool = True):
+    """yt-dlp ko ALAG process mein chalane ka command. Process khatam hote hi uski poori memory wapas."""
+    url = f"https://www.youtube.com/watch?v={video_id}"
+    cmd = [sys.executable, "-m", "yt_dlp", "--no-playlist", "--quiet", "--no-progress",
+           "--socket-timeout", "30", "--retries", "3", "--concurrent-fragments", "2",
+           "--match-filters", f"!is_live & duration<=?{MAX_DURATION}"]
+    if with_js_flag:
+        cmd += ["--js-runtimes", "node"]
+    ck = _cookies_path()
+    if ck:
+        cmd += ["--cookies", ck]
+    clients = os.getenv("YT_PLAYER_CLIENTS", "").strip()
+    if clients:
+        cmd += ["--extractor-args", f"youtube:player_client={clients}"]
+    if kind == "audio":
+        if AUDIO_MP3:
+            cmd += ["-x", "--audio-format", "mp3", "--audio-quality", "128K"]
+        else:
+            cmd += ["-f", "bestaudio[ext=m4a]/bestaudio/best"]
+        cmd += ["-o", os.path.join(CACHE_DIR, "%(id)s.%(ext)s")]
+    else:
+        h = VIDEO_MAX_HEIGHT
+        cmd += ["-f", (f"bv*[height<={h}][ext=mp4]+ba[ext=m4a]/bv*[height<={h}]+ba/"
+                       f"b[height<={h}]/bv*+ba/b"),
+                "--merge-output-format", "mp4",
+                "-o", os.path.join(CACHE_DIR, "%(id)s_v.%(ext)s")]
+    cmd.append(url)
+    return cmd
+
+
+async def _run_ytdlp(cmd):
+    """Return (returncode, stderr, killed_for_memory, peak_mb)."""
+    proc = await asyncio.create_subprocess_exec(
+        *cmd, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
+    state = {"killed": False, "peak": 0}
+
+    async def watchdog():
+        while proc.returncode is None:
+            await asyncio.sleep(0.5)
+            mb = _container_anon_mb()
+            if mb is None:
+                return
+            state["peak"] = max(state["peak"], mb)
+            if mb > MEM_KILL_MB:
+                state["killed"] = True
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+                return
+
+    task = asyncio.create_task(watchdog())
+    try:
+        _, err = await asyncio.wait_for(proc.communicate(), timeout=DOWNLOAD_TIMEOUT)
+    except asyncio.TimeoutError:
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            pass
+        await proc.wait()
+        raise RuntimeError("Download timeout (server bahut slow ya YouTube ne roka)")
+    finally:
+        task.cancel()
+    return proc.returncode, (err or b"").decode(errors="ignore"), state["killed"], state["peak"]
+
+
+def _stderr_reason(err: str) -> str:
+    lines = [l.strip() for l in err.splitlines() if l.strip().startswith(("ERROR", "WARNING"))]
+    return " | ".join(dict.fromkeys(_clean(l) for l in lines[-4:]))
+
+
+async def _download_async(video_id: str, kind: str) -> str:
     cached = _find_audio(video_id) if kind == "audio" else _find_video(video_id)
     if cached:
         os.utime(cached)
         return cached
 
-    opts = _base_opts()
-    cap = _CaptureLogger()
-    opts["logger"] = cap
-    opts["no_warnings"] = False
-    opts["match_filter"] = _match_filter
-    opts["concurrent_fragment_downloads"] = 4
-    if kind == "audio":
-        if AUDIO_MP3:
-            opts.update({
-                "format": "bestaudio/best",
-                "postprocessors": [{"key": "FFmpegExtractAudio",
-                                    "preferredcodec": "mp3", "preferredquality": "128"}],
-            })
-        else:
-            opts["format"] = "bestaudio[ext=m4a]/bestaudio/best"
-    else:
-        h = VIDEO_MAX_HEIGHT
-        opts.update({
-            # mp4+m4a pehle, nahi mile to koi bhi video+audio, aakhir mein best
-            "format": (f"bv*[height<={h}][ext=mp4]+ba[ext=m4a]/bv*[height<={h}]+ba/"
-                       f"b[height<={h}]/bv*+ba/b"),
-            "merge_output_format": "mp4",
-            "outtmpl": os.path.join(CACHE_DIR, "%(id)s_v.%(ext)s"),
-        })
+    rc, err, killed, peak = await _run_ytdlp(_ytdlp_cmd(video_id, kind))
+    # Purana yt-dlp --js-runtimes na samjhe to us flag ke bina ek baar aur koshish
+    if rc not in (0, None) and not killed and "js-runtimes" in err and (
+            "no such option" in err.lower() or "unrecognized" in err.lower()):
+        rc, err, killed, peak = await _run_ytdlp(_ytdlp_cmd(video_id, kind, with_js_flag=False))
 
-    try:
-        with _make_ydl(opts) as ydl:
-            ydl.extract_info(url, download=True)   # ek hi baar extract + download (pehle do baar hota tha)
-    except Exception as e:
-        why = " | ".join(dict.fromkeys(_clean(m) for m in cap.msgs[-4:]))
-        raise RuntimeError(f"{_clean(e)}" + (f" || {why}" if why else ""))
+    LOG.warning("%s download %s: rc=%s peak=%s MB killed=%s", kind, video_id, rc, peak or "?", killed)
+    _trim_memory()
+
+    if killed:
+        raise HTTPException(503, "Server busy (low memory), try again in a minute")
 
     result = _find_audio(video_id) if kind == "audio" else _find_video(video_id)
-    if not result:
-        raise HTTPException(413, "Video bahut lamba/live hai ya file ban nahi paayi")
-    return result
+    if result:
+        return result
+    reason = _stderr_reason(err)
+    if rc not in (0, None) or reason:
+        raise RuntimeError(reason or f"yt-dlp exit code {rc}")
+    raise HTTPException(413, "Video bahut lamba/live hai ya file ban nahi paayi")
 
 
-async def _serve(video_id: str, key: str, kind: str):
-    await _authorize(key, kind)
-    _check_id(video_id)
-    mem = _container_anon_mb()
-    if mem is not None:
-        LOG.warning("memory before %s download: %s MB (guard %s MB)", kind, mem, MEM_GUARD_MB)
-        if mem > MEM_GUARD_MB and not _find_audio(video_id):
-            raise HTTPException(503, "Server busy (low memory), try again in a minute")
-    if kind == "video" and not ENABLE_VIDEO:
-        raise HTTPException(403, "Video is disabled on this free server (low memory). Use /play for audio.")
+async def _acquire_file(video_id: str, kind: str) -> str:
+    """Lock + ek-ek download + memory guard ke saath file taiyar karke path deta hai."""
     lock = _locks.setdefault(f"{kind}:{video_id}", asyncio.Lock())
     async with lock:
         async with _sem:
+            cached = _find_audio(video_id) if kind == "audio" else _find_video(video_id)
+            if not cached:
+                mem = _container_anon_mb()
+                if mem is not None and mem > MEM_GUARD_MB:
+                    _trim_memory()
+                    mem = _container_anon_mb()
+                LOG.warning("memory before %s download: %s MB (guard %s MB)", kind, mem, MEM_GUARD_MB)
+                if mem is not None and mem > MEM_GUARD_MB:
+                    raise HTTPException(503, "Server busy (low memory), try again in a minute")
             try:
-                path = await asyncio.get_event_loop().run_in_executor(
-                    None, _download, video_id, kind)
+                return await _download_async(video_id, kind)
             except HTTPException:
                 raise
             except Exception as e:
                 LOG.error("download fail %s %s: %s", kind, video_id, e)
                 raise HTTPException(502, f"Download fail: {str(e)[:450]}")
+
+
+async def _serve(video_id: str, key: str, kind: str):
+    await _authorize(key, kind)
+    _check_id(video_id)
+    if kind == "video" and not ENABLE_VIDEO:
+        raise HTTPException(403, "Video is disabled on this free server (low memory). Use /play for audio.")
+    path = await _acquire_file(video_id, kind)
     _cleanup()
     if kind == "audio":
         mime = AUDIO_MIME.get(os.path.splitext(path)[1].lower(), "audio/mpeg")
     else:
         mime = "video/mp4"
     return FileResponse(path, media_type=mime)
+
+
+async def local_audio_file(video_id: str) -> str:
+    """Bot ke andar se seedha (HTTP ke bina) audio file ka path. Error par RuntimeError."""
+    try:
+        _check_id(video_id)
+        path = await _acquire_file(video_id, "audio")
+    except HTTPException as e:
+        raise RuntimeError(f"{e.status_code}: {e.detail}")
+    _cleanup()
+    return path
+
+
+def release(video_id: str):
+    """Gaana khatam hone par uski cache files hata do aur memory OS ko wapas do."""
+    if not VIDEO_ID_RE.match(str(video_id)):
+        return
+    for pat in (f"{video_id}.*", f"{video_id}_v.*"):
+        for path in glob.glob(os.path.join(CACHE_DIR, pat)):
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+    _locks.pop(f"audio:{video_id}", None)
+    _locks.pop(f"video:{video_id}", None)
+    _trim_memory()
+
+
+# Start par purani bachi hui cache files hata do (Render restart ke baad disk waise bhi khali hoti hai)
+for _f in glob.glob(os.path.join(CACHE_DIR, "*")):
+    try:
+        os.remove(_f)
+    except OSError:
+        pass
 
 
 @router.get("/stream/audio/{video_id}")

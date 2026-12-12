@@ -172,7 +172,7 @@ async def _resolve_link(video_id: str) -> str:
                 ) as resp:
                     if resp.status >= 400:
                         last_err = f"API ne status {resp.status} diya: {(await resp.text())[:200]}"
-                        await asyncio.sleep(2)
+                        await asyncio.sleep(10 if resp.status == 503 else 2)
                         continue
 
                     ctype = (resp.headers.get("Content-Type") or "").lower()
@@ -290,6 +290,40 @@ def _cleanup_old_files(max_age_sec: int = 6 * 3600):
         pass
 
 
+async def _local_audio(video_id: str) -> str:
+    """Bot ke andar hi download (alag process mein yt-dlp) — file ka path milta hai. 3 koshish."""
+    from stream_api.main import local_audio_file
+    last = "download fail"
+    for _ in range(3):
+        try:
+            return await local_audio_file(video_id)
+        except Exception as e:
+            last = str(e) or repr(e)
+            await asyncio.sleep(10 if "busy" in last.lower() else 3)
+    raise Exception(last)
+
+
+def release_track_files(video_id: str):
+    """Gaana khatam/skip/stop hone par uski files hata do (disk + memory khali)."""
+    safe_id = "".join(ch for ch in str(video_id) if ch.isalnum() or ch in "-_")
+    if not safe_id:
+        return
+    try:
+        from stream_api.main import release
+        release(safe_id)
+    except Exception:
+        pass
+    try:
+        for name in os.listdir(DOWNLOAD_DIR):
+            if name.startswith(safe_id + "."):
+                try:
+                    os.remove(os.path.join(DOWNLOAD_DIR, name))
+                except OSError:
+                    pass
+    except OSError:
+        pass
+
+
 async def get_stream_url(video_id: str) -> str:
     """
     API se link lekar audio ko LOCAL file mein download karta hai aur us file
@@ -297,6 +331,9 @@ async def get_stream_url(video_id: str) -> str:
     or directory' error aa raha tha, local file se woh problem nahi aati.)
     Pehle se downloaded file ho to wahi reuse hoti hai.
     """
+    if config.LOCAL_STREAM:
+        return await _local_audio(video_id)
+
     safe_id = "".join(ch for ch in str(video_id) if ch.isalnum() or ch in "-_")
     final_path = os.path.abspath(os.path.join(DOWNLOAD_DIR, f"{safe_id}.mp3"))
 
