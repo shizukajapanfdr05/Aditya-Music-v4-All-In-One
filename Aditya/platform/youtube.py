@@ -8,7 +8,7 @@ import time
 import json
 
 from Aditya.core import config
-from stream_api.main import _make_ydl, _cookies_path
+from Aditya.platform import ghworker
 
 LOG = logging.getLogger("MusicBot")
 
@@ -41,23 +41,6 @@ def _track_dict(video_id: str, title: str = "Unknown", duration: str = "") -> di
     }
 
 
-def _ytdlp_search(query: str, n: int):
-    """yt-dlp se search (YouTube ke page-scraping se zyada bharosemand)."""
-    opts = {"quiet": True, "no_warnings": True, "extract_flat": True,
-            "skip_download": True, "socket_timeout": 20}
-    ck = _cookies_path()
-    if ck:
-        opts["cookiefile"] = ck
-    with _make_ydl(opts) as ydl:
-        info = ydl.extract_info(f"ytsearch{n}:{query}", download=False)
-    out = []
-    for e in (info or {}).get("entries") or []:
-        vid = (e or {}).get("id") or ""
-        if len(vid) == 11:
-            out.append(_track_dict(vid, e.get("title"), _fmt_duration(e.get("duration"))))
-    return out
-
-
 def _legacy_search(query: str, n: int):
     """Purani library — sirf backup ke liye."""
     from youtube_search import YoutubeSearch
@@ -69,23 +52,22 @@ def _legacy_search(query: str, n: int):
     return out
 
 
-def _search_sync(query: str, n: int):
+async def _search(query: str, n: int):
+    """Pehle yt-dlp (alag process mein), nahi mila to purani library."""
     try:
-        res = _ytdlp_search(query, n)
+        from stream_api.main import search_videos
+        rows = await search_videos(query, n)
+        res = [_track_dict(r["id"], r.get("title"), _fmt_duration(r.get("duration"))) for r in rows]
         if res:
             return res
     except Exception as e:
-        LOG.warning(f"yt-dlp search fail ({query!r}): {e}")
+        LOG.warning(f"yt-dlp search fail ({query!r}): {e!r}")
     try:
-        return _legacy_search(query, n)
+        loop = asyncio.get_event_loop()
+        return await loop.run_in_executor(None, _legacy_search, query, n)
     except Exception as e:
         LOG.warning(f"backup search bhi fail ({query!r}): {e!r}")
     return []
-
-
-async def _search(query: str, n: int):
-    loop = asyncio.get_event_loop()
-    return await loop.run_in_executor(None, _search_sync, query, n)
 
 
 async def search_track(query: str):
@@ -331,6 +313,9 @@ async def get_stream_url(video_id: str) -> str:
     or directory' error aa raha tha, local file se woh problem nahi aati.)
     Pehle se downloaded file ho to wahi reuse hoti hai.
     """
+    if ghworker.enabled():
+        # GitHub Actions par download — Render ki memory par koi bojh nahi
+        return await ghworker.fetch_audio(video_id, DOWNLOAD_DIR)
     if config.LOCAL_STREAM:
         return await _local_audio(video_id)
 

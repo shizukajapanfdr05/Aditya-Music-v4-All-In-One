@@ -1,0 +1,183 @@
+"""
+GitHub Actions ko download-worker banane ke liye.
+
+Flow:
+  1. Bot GitHub par workflow (fetch.yml) trigger karta hai: video_id + request_id.
+  2. Workflow GitHub ke bade server par yt-dlp se audio nikalta hai aur ek Release (r-<request_id>) mein asset ki tarah daalta hai.
+     Fail ho to Release ke notes mein "FAILED: <wajah>" likhta hai.
+  3. Bot Release ko poll karta hai, chhoti audio file download karta hai, aur Release hata deta hai.
+Isse Render ki memory mein yt-dlp / Node.js ka bojh nahi aata.
+
+Env: GH_TOKEN, GH_REPO (owner/repo), GH_WORKFLOW (default fetch.yml), GH_REF (default main),
+     GH_WAIT_SEC (default 200), GH_MAX_PARALLEL (default 3)
+"""
+import asyncio
+import logging
+import os
+import time
+
+import aiohttp
+
+LOG = logging.getLogger("MusicBot")
+API = "https://api.github.com"
+AUDIO_EXTS = (".m4a", ".webm", ".opus", ".ogg", ".mp3", ".aac")
+
+_sem = asyncio.Semaphore(int(os.getenv("GH_MAX_PARALLEL", "3")))
+_locks: dict = {}
+
+
+class WorkerFailed(RuntimeError):
+    """Worker ne bataya ki download fail (YouTube error, timeout...) — dobara koshish bekaar."""
+
+
+def enabled() -> bool:
+    return bool(os.getenv("GH_TOKEN", "").strip() and os.getenv("GH_REPO", "").strip())
+
+
+def _cfg():
+    return {
+        "token": os.getenv("GH_TOKEN", "").strip(),
+        "repo": os.getenv("GH_REPO", "").strip(),
+        "wf": os.getenv("GH_WORKFLOW", "fetch.yml").strip(),
+        "ref": os.getenv("GH_REF", "main").strip(),
+        "wait": int(os.getenv("GH_WAIT_SEC", "200")),
+    }
+
+
+def _headers(token: str):
+    return {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": "music-bot-worker",
+    }
+
+
+def _cached(video_id: str, download_dir: str):
+    try:
+        for name in os.listdir(download_dir):
+            if name.startswith(video_id + ".") and name.lower().endswith(AUDIO_EXTS):
+                p = os.path.join(download_dir, name)
+                if os.path.getsize(p) > 20_000:
+                    os.utime(p)
+                    return os.path.abspath(p)
+    except OSError:
+        pass
+    return None
+
+
+async def _download_asset(s, c, asset: dict, dest: str):
+    url = f"{API}/repos/{c['repo']}/releases/assets/{asset['id']}"
+    loc = None
+    async with s.get(url, headers={"Accept": "application/octet-stream"}, allow_redirects=False) as r:
+        if r.status in (301, 302, 303, 307, 308):
+            loc = r.headers.get("Location")
+        elif r.status == 200:
+            with open(dest + ".part", "wb") as f:
+                async for chunk in r.content.iter_chunked(64 * 1024):
+                    f.write(chunk)
+        else:
+            raise RuntimeError(f"asset download status {r.status}")
+    if loc:
+        # redirect ke baad GitHub ka token doosre host ko nahi bhejna — naya session (bina auth)
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=120)) as s2:
+            async with s2.get(loc) as r2:
+                if r2.status != 200:
+                    raise RuntimeError(f"asset blob status {r2.status}")
+                with open(dest + ".part", "wb") as f:
+                    async for chunk in r2.content.iter_chunked(64 * 1024):
+                        f.write(chunk)
+    if not os.path.isfile(dest + ".part") or os.path.getsize(dest + ".part") < 20_000:
+        try:
+            os.remove(dest + ".part")
+        except OSError:
+            pass
+        raise WorkerFailed("downloaded audio file bahut chhoti/khali hai")
+    os.replace(dest + ".part", dest)
+
+
+async def _delete_release(s, c, release_id, tag: str):
+    """Release + tag hata do (copyrighted gaana repo mein na rahe). Fail ho to ignore."""
+    try:
+        async with s.delete(f"{API}/repos/{c['repo']}/releases/{release_id}") as r:
+            pass
+        async with s.delete(f"{API}/repos/{c['repo']}/git/refs/tags/{tag}") as r:
+            pass
+    except Exception as e:
+        LOG.warning("GitHub release cleanup fail: %r", e)
+
+
+async def _fetch_once(video_id: str, download_dir: str) -> str:
+    c = _cfg()
+    rid = f"{video_id}-{int(time.time())}"
+    tag = f"r-{rid}"
+    t0 = time.time()
+    async with aiohttp.ClientSession(headers=_headers(c["token"]),
+                                     timeout=aiohttp.ClientTimeout(total=60)) as s:
+        # 1) workflow trigger
+        body = {"ref": c["ref"], "inputs": {"video_id": video_id, "request_id": rid}}
+        async with s.post(f"{API}/repos/{c['repo']}/actions/workflows/{c['wf']}/dispatches", json=body) as r:
+            if r.status != 204:
+                txt = (await r.text())[:200]
+                if r.status >= 500:
+                    raise RuntimeError(f"GitHub dispatch {r.status}")
+                hint = " (token/repo/workflow file ka naam check karo)" if r.status in (401, 403, 404, 422) else ""
+                raise WorkerFailed(f"GitHub dispatch fail {r.status}{hint}: {txt}")
+
+        # 2) release ka intezaar
+        deadline = time.time() + c["wait"]
+        delay = 10
+        data = None
+        asset = None
+        while time.time() < deadline:
+            await asyncio.sleep(delay)
+            delay = 3
+            async with s.get(f"{API}/repos/{c['repo']}/releases/tags/{tag}") as rr:
+                if rr.status == 404:
+                    continue
+                if rr.status != 200:
+                    raise RuntimeError(f"GitHub poll status {rr.status}")
+                data = await rr.json()
+            note = (data.get("body") or "").strip()
+            if note.startswith("FAILED"):
+                await _delete_release(s, c, data.get("id"), tag)
+                raise WorkerFailed(note[:300])
+            assets = [a for a in data.get("assets", [])
+                      if a.get("state") == "uploaded" and str(a.get("name", "")).lower().endswith(AUDIO_EXTS)]
+            if assets:
+                asset = assets[0]
+                break
+        if not asset:
+            raise WorkerFailed(f"GitHub worker timeout ({c['wait']}s) — workflow chala nahi ya bahut slow hai")
+
+        # 3) file download + safai
+        ext = os.path.splitext(asset["name"])[1].lower()
+        os.makedirs(download_dir, exist_ok=True)
+        dest = os.path.abspath(os.path.join(download_dir, f"{video_id}{ext}"))
+        await _download_asset(s, c, asset, dest)
+        await _delete_release(s, c, data.get("id"), tag)
+    LOG.warning("GitHub worker: %s ready in %.0fs (%d KB)", video_id, time.time() - t0, os.path.getsize(dest) // 1024)
+    return dest
+
+
+async def fetch_audio(video_id: str, download_dir: str) -> str:
+    cached = _cached(video_id, download_dir)
+    if cached:
+        return cached
+    lock = _locks.setdefault(video_id, asyncio.Lock())
+    async with lock:
+        cached = _cached(video_id, download_dir)
+        if cached:
+            return cached
+        async with _sem:
+            last = None
+            for _ in range(2):
+                try:
+                    return await _fetch_once(video_id, download_dir)
+                except WorkerFailed:
+                    raise
+                except (aiohttp.ClientError, asyncio.TimeoutError, RuntimeError) as e:
+                    last = e
+                    LOG.warning("GitHub worker network/API error, retry: %r", e)
+                    await asyncio.sleep(3)
+            raise RuntimeError(f"GitHub worker error: {last}")

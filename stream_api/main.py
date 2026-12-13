@@ -22,7 +22,6 @@ import time
 
 from fastapi import APIRouter, FastAPI, HTTPException, Query
 from fastapi.responses import FileResponse
-from yt_dlp import YoutubeDL
 
 from stream_api import keystore
 
@@ -66,10 +65,13 @@ async def _authorize(key: str, kind: str):
 
 
 # Download se pehle container ki memory is se zyada ho to naya download mana (crash se behtar)
-MEM_GUARD_MB = int(os.getenv("MEM_GUARD_MB", "330"))
+MEM_GUARD_MB = int(os.getenv("MEM_GUARD_MB", "300"))
 # Download ke dauran memory is se upar jaye to yt-dlp ko turant band kar do (container 512 MB par girta hai)
-MEM_KILL_MB = int(os.getenv("MEM_KILL_MB", "460"))
+MEM_KILL_MB = int(os.getenv("MEM_KILL_MB", "440"))
 DOWNLOAD_TIMEOUT = int(os.getenv("DOWNLOAD_TIMEOUT_SEC", "240"))
+# Audio ke liye pehle HALKA tarika (android_vr client: JavaScript solver/Node nahi chalta, memory kam).
+# Fail ho to normal tarika. Band karne ke liye LIGHT_FIRST=0.
+LIGHT_FIRST = os.getenv("LIGHT_FIRST", "1") == "1"
 
 
 def _container_anon_mb():
@@ -115,48 +117,9 @@ def _cookies_path():
     return None
 
 
-class _CaptureLogger:
-    """yt-dlp ki warnings/errors pakadta hai, taaki asli wajah (jaise bot-check) dikh sake."""
-    def __init__(self):
-        self.msgs = []
-
-    def debug(self, m):
-        pass
-
-    def info(self, m):
-        pass
-
-    def warning(self, m):
-        self.msgs.append(str(m))
-
-    def error(self, m):
-        self.msgs.append(str(m))
-
-
 def _clean(msg: str) -> str:
     msg = str(msg).split("; please report")[0]
     return msg.replace("ERROR: ", "").replace("WARNING: ", "").strip()
-
-
-def _make_ydl(opts: dict):
-    # Node.js runtime enable karo (YouTube ke signature solve karne ke liye zaroori)
-    try:
-        return YoutubeDL({**opts, "js_runtimes": {"node": {}}})
-    except Exception:
-        return YoutubeDL(opts)
-
-
-def _base_opts():
-    opts = {"quiet": True, "no_warnings": True, "noplaylist": True,
-            "outtmpl": os.path.join(CACHE_DIR, "%(id)s.%(ext)s"),
-            "socket_timeout": 30, "retries": 3}
-    ck = _cookies_path()
-    if ck:
-        opts["cookiefile"] = ck
-    clients = os.getenv("YT_PLAYER_CLIENTS", "").strip()   # optional, jaise: tv,web_safari,mweb
-    if clients:
-        opts["extractor_args"] = {"youtube": {"player_client": [c.strip() for c in clients.split(",") if c.strip()]}}
-    return opts
 
 
 def _find_audio(video_id: str):
@@ -194,20 +157,74 @@ def _trim_memory():
         pass
 
 
-def _ytdlp_cmd(video_id: str, kind: str, with_js_flag: bool = True):
+def _drop_page_cache(path: str):
+    """Download ki hui file ka page-cache chhodo (kuch hosts cache ko bhi memory ginte hain)."""
+    try:
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+        finally:
+            os.close(fd)
+    except Exception:
+        pass
+
+
+_search_sem = asyncio.Semaphore(1)
+
+
+async def search_videos(query: str, n: int = 1):
+    """YouTube search — yt-dlp ALAG process mein (bot ki memory mein yt-dlp load nahi hota).
+    Return: [{"id","title","duration"(seconds)}]"""
+    import json
+    cmd = [sys.executable, "-m", "yt_dlp", "--quiet", "--no-warnings", "--flat-playlist",
+           "--dump-json", "--socket-timeout", "20", f"ytsearch{int(n)}:{query}"]
+    ck = _cookies_path()
+    if ck:
+        cmd[3:3] = ["--cookies", ck]
+    async with _search_sem:
+        proc = await asyncio.create_subprocess_exec(
+            *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+        try:
+            out, _ = await asyncio.wait_for(proc.communicate(), timeout=60)
+        except asyncio.TimeoutError:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+            await proc.wait()
+            raise RuntimeError("search timeout")
+    rows = []
+    for line in out.decode(errors="ignore").splitlines():
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
+        vid = str(d.get("id") or "")
+        if VIDEO_ID_RE.match(vid):
+            rows.append({"id": vid, "title": d.get("title"), "duration": d.get("duration")})
+    _trim_memory()
+    return rows
+
+
+def _ytdlp_cmd(video_id: str, kind: str, with_js_flag: bool = True, light: bool = False):
     """yt-dlp ko ALAG process mein chalane ka command. Process khatam hote hi uski poori memory wapas."""
     url = f"https://www.youtube.com/watch?v={video_id}"
     cmd = [sys.executable, "-m", "yt_dlp", "--no-playlist", "--quiet", "--no-progress",
            "--socket-timeout", "30", "--retries", "3", "--concurrent-fragments", "2",
            "--match-filters", f"!is_live & duration<=?{MAX_DURATION}"]
-    if with_js_flag:
-        cmd += ["--js-runtimes", "node"]
-    ck = _cookies_path()
-    if ck:
-        cmd += ["--cookies", ck]
-    clients = os.getenv("YT_PLAYER_CLIENTS", "").strip()
-    if clients:
-        cmd += ["--extractor-args", f"youtube:player_client={clients}"]
+    if light:
+        # android_vr: na cookies, na JS solver — sabse kam memory
+        cmd += ["--extractor-args", "youtube:player_client=android_vr"]
+    else:
+        if with_js_flag:
+            cmd += ["--js-runtimes", "node"]
+        ck = _cookies_path()
+        if ck:
+            cmd += ["--cookies", ck]
+        clients = os.getenv("YT_PLAYER_CLIENTS", "").strip()
+        if clients:
+            cmd += ["--extractor-args", f"youtube:player_client={clients}"]
     if kind == "audio":
         if AUDIO_MP3:
             cmd += ["-x", "--audio-format", "mp3", "--audio-quality", "128K"]
@@ -271,6 +288,21 @@ async def _download_async(video_id: str, kind: str) -> str:
         os.utime(cached)
         return cached
 
+    # Stage 1 (sirf audio): halka tarika
+    if kind == "audio" and LIGHT_FIRST and not os.getenv("YT_PLAYER_CLIENTS", "").strip():
+        rc, err, killed, peak = await _run_ytdlp(_ytdlp_cmd(video_id, kind, light=True))
+        LOG.warning("audio LIGHT download %s: rc=%s peak=%s MB killed=%s", video_id, rc, peak or "?", killed)
+        _trim_memory()
+        if killed:
+            raise HTTPException(503, "Server busy (low memory), try again in a minute")
+        result = _find_audio(video_id)
+        if result:
+            _drop_page_cache(result)
+            return result
+        if rc == 0:   # filter ne roka (bahut lamba/live) — dusre tarike se bhi wahi hoga
+            raise HTTPException(413, "Video bahut lamba/live hai ya file ban nahi paayi")
+        LOG.warning("light fail (%s) -> normal tarika", _stderr_reason(err)[:160])
+
     rc, err, killed, peak = await _run_ytdlp(_ytdlp_cmd(video_id, kind))
     # Purana yt-dlp --js-runtimes na samjhe to us flag ke bina ek baar aur koshish
     if rc not in (0, None) and not killed and "js-runtimes" in err and (
@@ -285,6 +317,7 @@ async def _download_async(video_id: str, kind: str) -> str:
 
     result = _find_audio(video_id) if kind == "audio" else _find_video(video_id)
     if result:
+        _drop_page_cache(result)
         return result
     reason = _stderr_reason(err)
     if rc not in (0, None) or reason:
