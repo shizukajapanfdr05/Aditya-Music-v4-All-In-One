@@ -9,7 +9,7 @@ Flow:
 Isse Render ki memory mein yt-dlp / Node.js ka bojh nahi aata.
 
 Env: GH_TOKEN, GH_REPO (owner/repo), GH_WORKFLOW (default fetch.yml), GH_REF (default main),
-     GH_WAIT_SEC (default 200), GH_MAX_PARALLEL (default 3)
+     GH_WAIT_SEC (default 1800), GH_MAX_PARALLEL (default 3)
 """
 import asyncio
 import logging
@@ -40,7 +40,7 @@ def _cfg():
         "repo": os.getenv("GH_REPO", "").strip(),
         "wf": os.getenv("GH_WORKFLOW", "fetch.yml").strip(),
         "ref": os.getenv("GH_REF", "main").strip(),
-        "wait": int(os.getenv("GH_WAIT_SEC", "200")),
+        "wait": int(os.getenv("GH_WAIT_SEC", "1800")),
     }
 
 

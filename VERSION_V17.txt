@@ -1,0 +1,9 @@
+Shizuka Music Bot V17 — Ultra-fast download tuning
+
+- Default maximum audio duration: 48 hours (172800 seconds).
+- Local yt-dlp: 4 concurrent fragments by default, configurable with YT_CONCURRENT_FRAGMENTS.
+- GitHub Actions worker: 8 concurrent fragments, 30-minute job timeout, retries/backoff.
+- GitHub worker polling default: 1800 seconds.
+- Local download timeout default: 900 seconds.
+
+Important: no external Render/GitHub deployment or live YouTube/Telegram playback test is performed by this ZIP build. Actual speed depends on YouTube, host bandwidth/resources, file size and Telegram. For low-memory Render instances, set YT_CONCURRENT_FRAGMENTS=2.
