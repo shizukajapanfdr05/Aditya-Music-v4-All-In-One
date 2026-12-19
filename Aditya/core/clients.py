@@ -38,7 +38,18 @@ LOGGER = logging.getLogger("MusicBot")
 # Process shuru hone ka time — /ping mein uptime dikhane ke liye
 START_TIME = time.monotonic()
 
-bot = Client(
+def _make_client(workers: int, **kw):
+    """Pyrogram har update ek 'worker' se chalata hai. /play 30-150 second tak GitHub ka intezaar karta hai,
+    to default (~5) workers bhar jaate the aur bot baaki sabko jawab nahi de pata tha. Workers sirf asyncio
+    tasks hain (halke), isliye zyada rakhna safe hai. sleep_threshold: FloodWait 60s tak khud ruk kar dobara bheje."""
+    try:
+        return Client(workers=workers, sleep_threshold=60, **kw)
+    except TypeError:
+        return Client(**kw)
+
+
+bot = _make_client(
+    64,
     name="MusicBot",
     api_id=config.API_ID,
     api_hash=config.API_HASH,
@@ -46,7 +57,8 @@ bot = Client(
     in_memory=True,
 )
 
-assistant = Client(
+assistant = _make_client(
+    8,
     name="Assistant",
     api_id=config.API_ID,
     api_hash=config.API_HASH,

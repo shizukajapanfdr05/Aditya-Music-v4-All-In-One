@@ -70,6 +70,19 @@ async def _search(query: str, n: int):
     return []
 
 
+async def probe_duration(path: str) -> str:
+    """Search se length na mili ho to ffprobe se file ki length nikalo ('3:33' format)."""
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "ffprobe", "-v", "error", "-show_entries", "format=duration",
+            "-of", "default=noprint_wrappers=1:nokey=1", str(path),
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+        out, _ = await asyncio.wait_for(proc.communicate(), timeout=20)
+        return _fmt_duration(float(out.decode().strip()))
+    except Exception:
+        return ""
+
+
 async def search_track(query: str):
     """Gaana dhoondta hai (naam ya YouTube link) — id/title/duration/thumbnail/url deta hai."""
     query = (query or "").strip()

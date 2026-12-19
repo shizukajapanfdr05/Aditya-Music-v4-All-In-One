@@ -1,4 +1,6 @@
 import asyncio
+import logging
+import os
 import threading
 
 import aiohttp
@@ -10,6 +12,7 @@ from pyrogram.types import BotCommand
 from Aditya.core import config
 from Aditya.core.clients import bot, assistant, call_py, LOGGER
 from Aditya.core.helpers import smallcaps_title
+from Aditya.core.watchdog import watchdog
 from stream_api.main import router as stream_router
 
 # Handlers register karne ke liye import karna zaroori hai
@@ -92,11 +95,13 @@ async def _run_once():
             LOGGER.warning(f"Log group mein message nahi bhej paya: {e}")
 
     keep_alive_task = asyncio.create_task(keep_alive())
+    watchdog_task = asyncio.create_task(watchdog([bot, assistant]))
 
     try:
         await idle()
     finally:
         keep_alive_task.cancel()
+        watchdog_task.cancel()
         try:
             await bot.stop()
         except Exception:
@@ -110,12 +115,18 @@ async def _run_once():
 
 async def main():
     """Koi unexpected crash ho to 10 second baad khud restart."""
+    failures = 0
     while True:
         try:
             await _run_once()
             break  # idle() sirf tabhi return karta hai jab process normally stop ho
         except Exception as e:
-            LOGGER.error(f"Bot crash ho gaya, 10 second mein restart kar raha hoon: {e}")
+            failures += 1
+            LOGGER.error(f"Bot crash ho gaya ({failures}/5), 10 second mein restart kar raha hoon: {e}")
+            if failures >= 5:
+                LOGGER.error("Bar-bar crash — poora process restart (Render dobara chalu karega)")
+                logging.shutdown()
+                os._exit(1)
             await asyncio.sleep(10)
 
 

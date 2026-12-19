@@ -9,7 +9,7 @@ Flow:
 Isse Render ki memory mein yt-dlp / Node.js ka bojh nahi aata.
 
 Env: GH_TOKEN, GH_REPO (owner/repo), GH_WORKFLOW (default fetch.yml), GH_REF (default main),
-     GH_WAIT_SEC (default 1800), GH_MAX_PARALLEL (default 3)
+     GH_WAIT_SEC (default 150), GH_MAX_PARALLEL (default 4)
 """
 import asyncio
 import logging
@@ -22,7 +22,7 @@ LOG = logging.getLogger("MusicBot")
 API = "https://api.github.com"
 AUDIO_EXTS = (".m4a", ".webm", ".opus", ".ogg", ".mp3", ".aac")
 
-_sem = asyncio.Semaphore(int(os.getenv("GH_MAX_PARALLEL", "3")))
+_sem = asyncio.Semaphore(int(os.getenv("GH_MAX_PARALLEL", "4")))
 _locks: dict = {}
 
 
@@ -40,7 +40,7 @@ def _cfg():
         "repo": os.getenv("GH_REPO", "").strip(),
         "wf": os.getenv("GH_WORKFLOW", "fetch.yml").strip(),
         "ref": os.getenv("GH_REF", "main").strip(),
-        "wait": int(os.getenv("GH_WAIT_SEC", "1800")),
+        "wait": int(os.getenv("GH_WAIT_SEC", "150")),
     }
 
 
@@ -94,6 +94,21 @@ async def _download_asset(s, c, asset: dict, dest: str):
             pass
         raise WorkerFailed("downloaded audio file bahut chhoti/khali hai")
     os.replace(dest + ".part", dest)
+
+
+async def _download_asset_retry(s, c, asset: dict, dest: str):
+    """Sirf file download dobara try karo (poora workflow dobara nahi — GitHub minutes bachte hain)."""
+    last = None
+    for i in range(3):
+        try:
+            return await _download_asset(s, c, asset, dest)
+        except WorkerFailed:
+            raise
+        except (aiohttp.ClientError, asyncio.TimeoutError, RuntimeError) as e:
+            last = e
+            LOG.warning("asset download retry %d/3: %r", i + 1, e)
+            await asyncio.sleep(2 + 2 * i)
+    raise RuntimeError(f"asset download fail: {last}")
 
 
 async def _delete_release(s, c, release_id, tag: str):
@@ -154,10 +169,15 @@ async def _fetch_once(video_id: str, download_dir: str) -> str:
         ext = os.path.splitext(asset["name"])[1].lower()
         os.makedirs(download_dir, exist_ok=True)
         dest = os.path.abspath(os.path.join(download_dir, f"{video_id}{ext}"))
-        await _download_asset(s, c, asset, dest)
+        await _download_asset_retry(s, c, asset, dest)
         await _delete_release(s, c, data.get("id"), tag)
     LOG.warning("GitHub worker: %s ready in %.0fs (%d KB)", video_id, time.time() - t0, os.path.getsize(dest) // 1024)
     return dest
+
+
+# In errors par naya run alag runner/IP par chal sakta hai -> retry. (Lamba/live/private video par retry nahi.)
+_TRANSIENT = ("sign in", "not a bot", "403", "429", "player response", "unable to download",
+              "timed out", "timeout", "temporar", "unexpected", "no audio file produced")
 
 
 async def fetch_audio(video_id: str, download_dir: str) -> str:
@@ -171,10 +191,16 @@ async def fetch_audio(video_id: str, download_dir: str) -> str:
             return cached
         async with _sem:
             last = None
-            for _ in range(2):
+            for attempt in range(3):
                 try:
                     return await _fetch_once(video_id, download_dir)
-                except WorkerFailed:
+                except WorkerFailed as e:
+                    # YouTube ka bot-check/403 aksar sirf us runner ke IP par hota hai —
+                    # naya run alag runner par chalta hai, isliye dobara koshish.
+                    if attempt < 2 and any(k in str(e).lower() for k in _TRANSIENT):
+                        LOG.warning("GitHub worker failed (%s) -> dobara koshish %d/2", str(e)[:120], attempt + 1)
+                        await asyncio.sleep(2)
+                        continue
                     raise
                 except (aiohttp.ClientError, asyncio.TimeoutError, RuntimeError) as e:
                     last = e

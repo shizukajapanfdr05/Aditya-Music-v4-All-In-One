@@ -26,7 +26,7 @@ from Aditya.core import config
 from Aditya.core import music_queue as q
 from Aditya.core import progress
 from Aditya.core.clients import bot, assistant, call_py, LOGGER, START_TIME
-from Aditya.platform.youtube import search_track, get_stream_url, get_video_file, release_track_files
+from Aditya.platform.youtube import search_track, get_stream_url, get_video_file, release_track_files, probe_duration
 from Aditya.core.helpers import (
     smallcaps,
     smallcaps_title,
@@ -47,7 +47,7 @@ ADMIN_STATUSES = (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.OWNER)
 # Free 512 MB server par video crash karati hai — default band. Bade server par ENABLE_VIDEO=1.
 VIDEO_ENABLED = os.getenv("ENABLE_VIDEO", "0") == "1"
 # Queue mein ek saath kitne gaane (naye gaane ke liye pehle se download hote hain — free server ke liye limit)
-MAX_QUEUE = int(os.getenv("MAX_QUEUE", "5"))
+MAX_QUEUE = int(os.getenv("MAX_QUEUE", "20"))
 
 COMMAND_NAMES = ["start", "help", "ping", "play", "vplay", "pause", "resume", "skip", "stop", "id"]
 
@@ -449,6 +449,8 @@ async def _do_play(message: Message, query: str, with_video: bool = False):
         )
 
     track["stream_url"] = stream_url
+    if not track.get("duration") and os.path.isfile(str(stream_url)):
+        track["duration"] = await probe_duration(stream_url)   # length pata na ho to file se nikalo
     if with_video:
         try:
             track["video_path"] = await get_video_file(track["id"])
