@@ -47,7 +47,7 @@ ADMIN_STATUSES = (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.OWNER)
 # Free 512 MB server par video crash karati hai — default band. Bade server par ENABLE_VIDEO=1.
 VIDEO_ENABLED = os.getenv("ENABLE_VIDEO", "0") == "1"
 # Queue mein ek saath kitne gaane (naye gaane ke liye pehle se download hote hain — free server ke liye limit)
-MAX_QUEUE = int(os.getenv("MAX_QUEUE", "20"))
+MAX_QUEUE = int(os.getenv("MAX_QUEUE", "100"))
 
 COMMAND_NAMES = ["start", "help", "ping", "play", "vplay", "pause", "resume", "skip", "stop", "id"]
 
