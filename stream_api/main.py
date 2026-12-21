@@ -30,7 +30,7 @@ LOG = logging.getLogger("stream_api")
 CACHE_DIR = os.path.abspath(os.getenv("CACHE_DIR", "api_cache"))
 CACHE_MAX_AGE = int(os.getenv("CACHE_MAX_AGE", str(6 * 3600)))
 COOKIES_SRC = os.getenv("YT_COOKIES_FILE", "")             # cookies.txt (Netscape format), optional
-MAX_DURATION = int(os.getenv("MAX_DURATION_SEC", str(192 * 3600)))   # default 192 ghante
+MAX_DURATION = int(os.getenv("MAX_DURATION_SEC", "3600"))   # 1 ghante se lamba gaana reject
 MAX_PARALLEL = int(os.getenv("MAX_PARALLEL", "1"))
 VIDEO_MAX_HEIGHT = int(os.getenv("VIDEO_MAX_HEIGHT", "360"))
 # AUDIO_MP3=1 karne par audio MP3 mein convert hota hai (CPU zyada lagta hai).
@@ -68,7 +68,7 @@ async def _authorize(key: str, kind: str):
 MEM_GUARD_MB = int(os.getenv("MEM_GUARD_MB", "300"))
 # Download ke dauran memory is se upar jaye to yt-dlp ko turant band kar do (container 512 MB par girta hai)
 MEM_KILL_MB = int(os.getenv("MEM_KILL_MB", "440"))
-DOWNLOAD_TIMEOUT = int(os.getenv("DOWNLOAD_TIMEOUT_SEC", "1800"))
+DOWNLOAD_TIMEOUT = int(os.getenv("DOWNLOAD_TIMEOUT_SEC", "240"))
 # Audio ke liye pehle HALKA tarika (android_vr client: JavaScript solver/Node nahi chalta, memory kam).
 # Fail ho to normal tarika. Band karne ke liye LIGHT_FIRST=0.
 LIGHT_FIRST = os.getenv("LIGHT_FIRST", "1") == "1"
@@ -211,7 +211,7 @@ def _ytdlp_cmd(video_id: str, kind: str, with_js_flag: bool = True, light: bool 
     """yt-dlp ko ALAG process mein chalane ka command. Process khatam hote hi uski poori memory wapas."""
     url = f"https://www.youtube.com/watch?v={video_id}"
     cmd = [sys.executable, "-m", "yt_dlp", "--no-playlist", "--quiet", "--no-progress",
-           "--socket-timeout", "30", "--retries", "3", "--concurrent-fragments", os.getenv("DL_FRAGMENTS", "6"),
+           "--socket-timeout", "30", "--retries", "3", "--concurrent-fragments", "2",
            "--match-filters", f"!is_live & duration<=?{MAX_DURATION}"]
     if light:
         # android_vr: na cookies, na JS solver — sabse kam memory

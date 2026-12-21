@@ -8,8 +8,8 @@ Flow:
   3. Bot Release ko poll karta hai, chhoti audio file download karta hai, aur Release hata deta hai.
 Isse Render ki memory mein yt-dlp / Node.js ka bojh nahi aata.
 
-Env: GH_TOKEN, GH_REPO (owner/repo), GH_WORKFLOW (default fetch.yml), GH_REF (khali = default branch),
-     GH_WAIT_SEC (default 300), GH_MAX_PARALLEL (default 4)
+Env: GH_TOKEN, GH_REPO (owner/repo), GH_WORKFLOW (default fetch.yml), GH_REF (default main),
+     GH_WAIT_SEC (default 150), GH_MAX_PARALLEL (default 4)
 """
 import asyncio
 import logging
@@ -39,8 +39,8 @@ def _cfg():
         "token": os.getenv("GH_TOKEN", "").strip(),
         "repo": os.getenv("GH_REPO", "").strip(),
         "wf": os.getenv("GH_WORKFLOW", "fetch.yml").strip(),
-        "ref": os.getenv("GH_REF", "").strip(),          # khali = repo ki default branch apne aap
-        "wait": int(os.getenv("GH_WAIT_SEC", "300")),
+        "ref": os.getenv("GH_REF", "main").strip(),
+        "wait": int(os.getenv("GH_WAIT_SEC", "150")),
     }
 
 
@@ -80,12 +80,12 @@ async def _download_asset(s, c, asset: dict, dest: str):
             raise RuntimeError(f"asset download status {r.status}")
     if loc:
         # redirect ke baad GitHub ka token doosre host ko nahi bhejna — naya session (bina auth)
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=3600, sock_read=90)) as s2:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=120)) as s2:
             async with s2.get(loc) as r2:
                 if r2.status != 200:
                     raise RuntimeError(f"asset blob status {r2.status}")
                 with open(dest + ".part", "wb") as f:
-                    async for chunk in r2.content.iter_chunked(256 * 1024):
+                    async for chunk in r2.content.iter_chunked(64 * 1024):
                         f.write(chunk)
     if not os.path.isfile(dest + ".part") or os.path.getsize(dest + ".part") < 20_000:
         try:
@@ -122,83 +122,6 @@ async def _delete_release(s, c, release_id, tag: str):
         LOG.warning("GitHub release cleanup fail: %r", e)
 
 
-
-_wf_cache = {"wf": None, "ref": None}
-
-
-async def _default_branch(s, c) -> str:
-    if c["ref"]:
-        return c["ref"]
-    if _wf_cache["ref"]:
-        return _wf_cache["ref"]
-    try:
-        async with s.get(f"{API}/repos/{c['repo']}") as r:
-            if r.status == 200:
-                _wf_cache["ref"] = (await r.json()).get("default_branch") or "main"
-                return _wf_cache["ref"]
-    except Exception:
-        pass
-    return "main"
-
-
-async def _candidate_workflows(s, c) -> list:
-    """Repo ke saare workflows mein se 'fetch-audio' wala dhoondo (file ka naam kuch bhi ho sakta hai)."""
-    try:
-        async with s.get(f"{API}/repos/{c['repo']}/actions/workflows?per_page=100") as r:
-            if r.status != 200:
-                return []
-            rows = (await r.json()).get("workflows", [])
-    except Exception:
-        return []
-    out = []
-    for w in rows:
-        if w.get("state") != "active":
-            continue
-        name = (w.get("name") or "").lower()
-        path = (w.get("path") or "").lower()
-        if name == "fetch-audio" or any(k in path for k in ("fetch", "worker", "audio", "shizuka")):
-            out.append(w)
-    out.sort(key=lambda w: 0 if (w.get("name") or "").lower() == "fetch-audio" else 1)
-    return out
-
-
-async def _dispatch(s, c, video_id: str, rid: str):
-    """Workflow trigger. GH_WORKFLOW galat/purana ho to khud sahi workflow dhoondh leta hai."""
-    ref = await _default_branch(s, c)
-    body = {"ref": ref, "inputs": {"video_id": video_id, "request_id": rid}}
-    ids = [_wf_cache["wf"] or c["wf"]]
-    tried = set()
-    last_status, last_txt = None, ""
-    for attempt in range(2):
-        for wf in ids:
-            tried.add(wf)
-            async with s.post(f"{API}/repos/{c['repo']}/actions/workflows/{wf}/dispatches", json=body) as r:
-                if r.status == 204:
-                    if _wf_cache["wf"] != wf:
-                        LOG.warning("GitHub worker: workflow '%s' mil gaya aur chal gaya", wf)
-                    _wf_cache["wf"] = wf
-                    return
-                last_status, last_txt = r.status, (await r.text())[:200]
-                if r.status >= 500:
-                    raise RuntimeError(f"GitHub dispatch {r.status}")
-                if r.status in (401, 403):
-                    raise WorkerFailed(f"GitHub token/permission galat ({r.status}): Actions + Contents = Read and write do. {last_txt}")
-        if attempt == 0:
-            _wf_cache["wf"] = None
-            cands = await _candidate_workflows(s, c)
-            ids = []
-            for w in cands:
-                fname = (w.get("path") or "").split("/")[-1]
-                if str(w["id"]) not in tried and fname not in tried:
-                    ids.append(str(w["id"]))
-            if not ids:
-                break
-    raise WorkerFailed(
-        f"GitHub dispatch fail {last_status}: {last_txt} | Check: workflow file repo mein "
-        f".github/workflows/ folder ke andar honi chahiye (branch: {ref}) aur usme workflow_dispatch hona chahiye"
-    )
-
-
 async def _fetch_once(video_id: str, download_dir: str) -> str:
     c = _cfg()
     rid = f"{video_id}-{int(time.time())}"
@@ -207,16 +130,23 @@ async def _fetch_once(video_id: str, download_dir: str) -> str:
     async with aiohttp.ClientSession(headers=_headers(c["token"]),
                                      timeout=aiohttp.ClientTimeout(total=60)) as s:
         # 1) workflow trigger
-        await _dispatch(s, c, video_id, rid)
+        body = {"ref": c["ref"], "inputs": {"video_id": video_id, "request_id": rid}}
+        async with s.post(f"{API}/repos/{c['repo']}/actions/workflows/{c['wf']}/dispatches", json=body) as r:
+            if r.status != 204:
+                txt = (await r.text())[:200]
+                if r.status >= 500:
+                    raise RuntimeError(f"GitHub dispatch {r.status}")
+                hint = " (token/repo/workflow file ka naam check karo)" if r.status in (401, 403, 404, 422) else ""
+                raise WorkerFailed(f"GitHub dispatch fail {r.status}{hint}: {txt}")
 
         # 2) release ka intezaar
         deadline = time.time() + c["wait"]
-        delay = 4
+        delay = 10
         data = None
         asset = None
         while time.time() < deadline:
             await asyncio.sleep(delay)
-            delay = 2
+            delay = 3
             async with s.get(f"{API}/repos/{c['repo']}/releases/tags/{tag}") as rr:
                 if rr.status == 404:
                     continue
